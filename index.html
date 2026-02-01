@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Vision Lens MAX LIVE</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jsqr/dist/jsQR.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.16.0"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd"></script>
+
+<style>
+html, body {margin:0;padding:0;width:100%;height:100%;overflow:hidden;font-family:Arial;background:#000;color:#fff;}
+#wrap {position:relative;width:100vw;height:100vh;overflow:hidden;}
+video {position:absolute;top:0;left:0;width:100%;height:100%;object-fit:cover;z-index:0;}
+canvas {position:absolute;top:0;left:0;width:100%;height:100%;z-index:1;}
+.overlay {
+  position:absolute;
+  border:2px solid #00ffcc;
+  font-weight:bold;
+  font-size:12px;
+  padding:2px 4px;
+  border-radius:4px;
+  cursor:pointer;
+  z-index:3;
+  white-space:nowrap;
+  transition: all 0.1s linear;
+  pointer-events:auto;
+}
+.overlay.link { border-color:#00aaff; background:rgba(0,170,255,0.2); }
+.overlay.email { border-color:#ff9900; background:rgba(255,153,0,0.2); }
+.overlay.phone { border-color:#00ff44; background:rgba(0,255,68,0.2); }
+.overlay.qr { border-color:#aa00ff; background:rgba(170,0,255,0.2); }
+.overlay.translated { font-size:10px; color:#ffff00; pointer-events:none; }
+#panel {position:fixed;top:10px;left:10px;right:10px;background:rgba(17,17,17,0.9);padding:8px;border-radius:10px;font-size:13px;z-index:5;max-height:30%;overflow:auto;}
+#ui {position:fixed;bottom:10px;left:0;right:0;text-align:center;z-index:5;}
+button {padding:10px 14px;margin:5px;border:none;border-radius:10px;background:#00aaff;color:white;font-weight:bold;font-size:14px;}
+.overlay:active { transform: scale(1.05); background:rgba(255,255,255,0.15); }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <video id="video" autoplay playsinline></video>
+  <canvas id="canvas"></canvas>
+</div>
+
+<div id="panel">Ready.</div>
+
+<div id="ui">
+  <button onclick="start()">LIVE SCAN</button>
+  <button onclick="freeze()">FREEZE</button>
+</div>
+
+<script>
+let video=document.getElementById('video');
+let canvas=document.getElementById('canvas');
+let ctx=canvas.getContext('2d');
+let panel=document.getElementById('panel');
+let running=false, frozen=false;
+let model, worker;
+let lastText="";
+
+async function start(){
+    const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment"}});
+    video.srcObject = stream;
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+    model = await cocoSsd.load();
+    worker = await Tesseract.createWorker();
+    await worker.load();
+    await worker.loadLanguage('eng');
+    await worker.initialize('eng');
+    running = true;
+    scanLoop();
+}
+
+function freeze(){ frozen = !frozen; panel.innerText = frozen ? "Frozen." : "Live scanning..."; }
+
+async function scanLoop(){
+    if(!running) return;
+    if(!frozen){
+        ctx.drawImage(video,0,0,canvas.width,canvas.height);
+        clearOverlays();
+        await detectQR();
+        await detectObjects();
+        await detectText();
+    }
+    requestAnimationFrame(scanLoop);
+}
+
+function clearOverlays(){ document.querySelectorAll('.overlay').forEach(e=>e.remove()); }
+
+async function detectQR(){
+    let imgData = ctx.getImageData(0,0,canvas.width,canvas.height);
+    let qr = jsQR(imgData.data,imgData.width,imgData.height);
+    if(qr){
+        makeOverlay(qr.location.topLeftCorner.x, qr.location.topLeftCorner.y, 120,40, qr.data, "qr", ()=>window.open(qr.data));
+    }
+}
+
+async function detectObjects(){
+    const preds = await model.detect(canvas);
+    for(const p of preds){
+        makeOverlay(p.bbox[0], p.bbox[1], p.bbox[2], p.bbox[3], p.class,"",null);
+        await detectTextInRegion(p.bbox[0], p.bbox[1], p.bbox[2], p.bbox[3]);
+    }
+}
+
+async function detectTextInRegion(x,y,w,h){
+    let imgData = ctx.getImageData(x, y, w, h);
+    let tempCanvas = document.createElement('canvas');
+    tempCanvas.width = w; tempCanvas.height = h;
+    tempCanvas.getContext('2d').putImageData(imgData,0,0);
+    const {data} = await worker.recognize(tempCanvas);
+    data.words.forEach(wrd=>{
+        if(wrd.confidence>70){
+            let tx = x + wrd.bbox.x0;
+            let ty = y + wrd.bbox.y0;
+            let tw = wrd.bbox.x1 - wrd.bbox.x0;
+            let th = wrd.bbox.y1 - wrd.bbox.y0;
+            let t = wrd.text.trim();
+            if(!t) return;
+            let type="", act=null;
+            if(/https?:\/\//.test(t)){ type="link"; act=()=>window.open(t); }
+            else if(/\S+@\S+\.\S+/.test(t)){ type="email"; act=()=>window.location="mailto:"+t; }
+            else if(/\+?\d{7,}/.test(t)){ type="phone"; act=()=>window.location="tel:"+t; }
+            else type=""; act=()=>navigator.clipboard.writeText(t);
+            makeOverlay(tx,ty,tw,th,t,type,act);
+            translateWord(tx,ty,tw,th,t);
+        }
+    });
+}
+
+async function detectText(){
+    const {data} = await worker.recognize(canvas);
+    lastText = data.text;
+    data.words.forEach(w=>{
+        if(w.confidence>70){
+            let x=w.bbox.x0, y=w.bbox.y0;
+            let wdt=w.bbox.x1-w.bbox.x0;
+            let hgt=w.bbox.y1-w.bbox.y0;
+            let t=w.text.trim();
+            if(!t) return;
+            let type="", act=null;
+            if(/https?:\/\//.test(t)){ type="link"; act=()=>window.open(t); }
+            else if(/\S+@\S+\.\S+/.test(t)){ type="email"; act=()=>window.location="mailto:"+t; }
+            else if(/\+?\d{7,}/.test(t)){ type="phone"; act=()=>window.location="tel:"+t; }
+            else type=""; act=()=>navigator.clipboard.writeText(t);
+            makeOverlay(x,y,wdt,hgt,t,type,act);
+            translateWord(x,y,wdt,hgt,t);
+        }
+    });
+    panel.innerText = "Detected text:\n"+lastText.slice(0,300);
+}
+
+function makeOverlay(x,y,w,h,label,type,action){
+    let d=document.createElement('div');
+    d.className="overlay "+type;
+    d.style.left=x+"px"; d.style.top=y+"px"; d.style.width=w+"px"; d.style.height=h+"px";
+    d.innerText=label;
+    if(action) d.onclick=action;
+    document.body.appendChild(d);
+}
+
+async function translateWord(x,y,w,h,text){
+    try{
+        let r = await fetch("https://api.mymemory.translated.net/get?q="+encodeURIComponent(text)+"&langpair=auto|en");
+        let j = await r.json();
+        let tr = document.createElement('div');
+        tr.className = "overlay translated";
+        tr.style.left=x+"px"; tr.style.top=(y+h)+"px"; tr.style.width=w+"px"; tr.style.height="auto";
+        tr.innerText = j.responseData.translatedText;
+        document.body.appendChild(tr);
+    }catch(e){}
+}
+</script>
+</body>
+</html>
